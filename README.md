@@ -1,75 +1,178 @@
-# Build a Coding Agent Harness with Python and Gemini
+# Coding Agent Harness (Python + Gemini)
 
-This is a hands-on, incremental version of the coding-agent harness described in [the reference article](https://tej.as/blog/how-to-build-a-coding-agent-harness). We will use Python and Google's `google-genai` SDK. The goal is to understand why each part exists, not just copy a finished program.
+A hands-on, production-inspired coding agent harness built incrementally in Python using Google's `google-genai` SDK and Python's standard library, following the concepts from [How to Build a Coding Agent Harness](https://tej.as/blog/how-to-build-a-coding-agent-harness).
 
-## How we will learn
+Rather than hiding tool execution behind opaque framework magic, every layer—tool schemas, manual tool loop, human-in-the-loop approvals, context compaction, phased verification, pause-and-resume persistence, SSE streaming, Web UI, unit tests, and evals—is explicit and inspectable.
 
-We will add one capability at a time and pause after each milestone so you can run it, inspect the behavior, and ask questions.
+---
 
-| Lesson | We will add | The problem it solves |
-| --- | --- | --- |
-| 0 — Chat loop | Gemini request, terminal input, and in-memory history | A model call by itself forgets earlier turns |
-| 1 — First tool | A read-only `read_file` function and a manual tool-call cycle | The model cannot inspect your project by itself |
-| 2 — Tool registry | `list_files`, then carefully scoped `write_file` and exact-match `edit_file` | A model needs a clear, bounded set of actions |
-| 3 — Shell and guardrails | Shell command tool, approval prompt, step and output limits | Actions that change state need control |
-| 4 — Context management | Keep useful history, cap tool output, and inspect token usage | Re-sending a growing conversation gets expensive |
-| 5 — Verification and phases | Run checks and split larger jobs into fresh, bounded tasks | Long jobs need recovery and verification |
-| 6 — Optional service layer | Sessions and an HTTP API | A terminal program can later serve other clients |
+## Architecture
 
-The reference article also explores provider-specific prompt caching/compaction, local models, and a browser-agent domain. Those are follow-up extensions; we will focus first on the coding harness and use Gemini-supported features where available.
+```mermaid
+flowchart TB
+    CLI["main.py (Terminal CLI + /goal)"] --> Engine["agent.py (Resumable Turn Engine)"]
+    UI["static/index.html (Web UI)"] -->|HTTP + SSE| Server["server.py (ThreadingHTTPServer)"]
+    HTTP["curl / API Clients"] -->|JSON + SSE| Server
+    Server --> Store["sessions.py (Atomic JSON in .sessions/)"]
+    Server --> Engine
+    Phases["phases.py (Planner + Verification)"] --> Engine
+    Engine --> Tools["tools.py (Tool Registry + Guardrails)"]
+    Engine --> Context["context.py (Token Stats + Compaction)"]
+    Eval["eval_harness.py (Isolated Benchmark)"] --> Engine
+```
 
-## Lesson 0 — A model call with memory
+### Core Request Lifecycle
+1. **Input**: A user prompt arrives from the CLI (`main.py`), HTTP API (`server.py`), Web UI (`static/index.html`), or benchmark runner (`eval_harness.py`).
+2. **Model + Manual Tool Loop (`agent.py`)**:
+   - Sends `history` + `SYSTEM_INSTRUCTION` + `GEMINI_TOOLS` to Gemini (blocking or `generate_content_stream`).
+   - Read-only tools (`list_files`, `read_file`) execute automatically and feed observations back into `history`.
+   - State-changing tools (`write_file`, `edit_file`, `run_command`) require explicit approval:
+     - **CLI mode**: blocks on `[approve?] ... [y/N]: `.
+     - **HTTP/Web UI mode**: pauses mid-batch, saves `PendingTurn` to `.sessions/<id>.json`, and returns `status="needs_approval"` until the client calls `POST /sessions/<id>/approve`.
+3. **Context Management (`context.py`)**:
+   - Tracks per-request and session token counts via `SessionStats`.
+   - After each completed turn, shrinks bulky tool outputs (`> 300` chars) in turns older than the last `2` user turns, and auto-summarizes older turns if `last_prompt_tokens >= 20,000`.
+4. **Phased Goals & Verification (`phases.py`)**:
+   - `/goal <task>` plans using `READ_ONLY_GEMINI_TOOLS` (`list_files`, `read_file` only), executes each phase in a **fresh** `phase_history` seeded with prior handoff notes, and runs deterministic shell checks (`exit_code: 0`) with 1 bounded recovery attempt on failure.
 
-### 1. Create an environment
+---
 
-From this folder, run:
+## Project Layout
 
+| File / Directory | Responsibility |
+| --- | --- |
+| `main.py` | Interactive terminal CLI (`/goal`, `/verify`, `/context`, `/compact`, `/quit`) |
+| `agent.py` | Shared resumable turn engine (`run_resumable_turn`, `resume_pending_turn`, SSE event hooks, `MAX_STEPS_PER_TURN = 10`) |
+| `tools.py` | `ToolSpec` / `TOOL_REGISTRY`, workspace boundary checks, protected paths, `run_command` (`30s` timeout), `8,000`-char output truncation |
+| `context.py` | `SessionStats`, turn-boundary history splitting, old tool-output pruning, LLM history summarization |
+| `phases.py` | Read-only planner (`plan_phases`), fresh-context phase execution (`run_phased_goal`), deterministic `verify_command` + recovery |
+| `sessions.py` | `Session` serialization (`Content`, `SessionStats`, `PendingTurn`) and thread-safe atomic JSON `SessionStore` in `.sessions/` |
+| `server.py` | Zero-dependency `ThreadingHTTPServer` serving the Web UI, JSON endpoints, and `text/event-stream` SSE |
+| `static/index.html` | Single-page Web UI with session sidebar, live token bar, streaming output, tool cards, and **Allow / Deny** buttons |
+| `eval_harness.py` | 6 isolated coding benchmark tasks measuring pass rate, request count, tool calls, tokens, and runtime |
+| `tests/` | Offline `unittest` suite (`test_tools.py`, `test_context.py`, `test_sessions_and_server.py`) |
+
+---
+
+## Quickstart
+
+### 1. Environment Setup
 ```bash
 python3 -m venv .venv
 source .venv/bin/activate
-python -m pip install -r requirements.txt
+python -m pip install -r requirements.txt python-dotenv
 ```
 
-`venv` gives this project its own Python packages. Activating it makes `python` and `pip` refer to that environment. `requirements.txt` lists the one external library used by the starter.
-
-### 2. Set a Gemini API key
-
-Create a key in [Google AI Studio](https://aistudio.google.com/app/apikey), then set it in your terminal. Keep the key private; do not paste it into source code or commit it.
-
-```bash
-export GEMINI_API_KEY="paste-your-key-here"
+Create a `.env` file (or export variables in your shell):
+```env
+GEMINI_API_KEY="your-google-ai-studio-key"
+GEMINI_MODEL="gemini-3.5-flash-lite"   # optional (defaults to gemini-3.5-flash-lite)
+HOST="127.0.0.1"                       # optional for server.py
+PORT="8000"                            # optional for server.py
 ```
 
-The SDK reads this environment variable when we create its client. You only need to set it again in a new terminal session.
+---
 
-### 3. Run the chat loop
+## Usage
 
+### Option A: Terminal CLI
 ```bash
 python main.py
 ```
+Built-in CLI commands:
+- `/goal <task>` — Plan and execute a multi-phase task in fresh contexts with deterministic verification
+- `/verify <cmd>` — Run a shell verification check (e.g. `/verify python3 -m unittest discover -s tests`)
+- `/context` — Print turn count, message count, character breakdown, and token usage
+- `/compact` — Prune old tool outputs and summarize turns older than the last `2` turns
+- `/quit` — Exit the session
 
-Try two messages that refer to each other, then type `/quit`. In this first lesson, Gemini is only a chat model: it cannot read or change files. We will add those capabilities in the next lesson through explicit tools.
+### Option B: Web UI & HTTP API
+Start the server:
+```bash
+python server.py
+```
+Open **`http://127.0.0.1:8000`** in your browser for the Web UI (session sidebar, live token counter, streamed responses, and **Allow / Deny** approval cards).
 
-### Read `main.py` line by line
+#### HTTP API Endpoints
+| Method & Path | Description |
+| --- | --- |
+| `GET /` | Serves the single-page Web UI (`static/index.html`) |
+| `GET /health` | Returns `{"status": "ok", "model": "..."}` |
+| `GET /sessions` | Lists all persisted sessions ordered by `updated_at` |
+| `POST /sessions` | Creates and persists a new session (`201`) |
+| `GET /sessions/<id>` | Returns session metadata, `stats`, `pending_action`, and `messages` transcript |
+| `POST /sessions/<id>/messages` | Sends `{"message": "..."}`; returns `status` (`completed` or `needs_approval`). Append `?stream=true` (or `Accept: text/event-stream`) for SSE |
+| `POST /sessions/<id>/approve` | Sends `{"approved": true \| false}` to resume a paused tool call. Supports `?stream=true` for SSE |
+| `POST /sessions/<id>/compact` | Compacts older turns and persists updated session state |
 
-- `import os` gives us access to environment variables, which is where the API key lives.
-- `from google import genai` imports the SDK's client interface.
-- `MODEL = ...` puts the model identifier in one place so it can be changed without editing the loop.
-- `SYSTEM_INSTRUCTION` sets the program's role and constraints for each request.
-- `main()` groups the application startup and terminal loop into a callable function.
-- `os.environ.get(...)` reads a setting without hard-coding a secret.
-- The `if not api_key` block detects missing setup early and prints a direct fix.
-- `genai.Client(api_key=api_key)` creates the SDK client used to make requests.
-- `history = []` is this program's memory. A model request does not automatically remember previous requests.
-- `while True` repeats the prompt/respond cycle until the user exits.
-- `input(...)` waits for a line from the person running the program.
-- `.strip()` removes surrounding whitespace; the empty-input check avoids sending a blank request.
-- The `/quit` check provides a simple, explicit exit command.
-- `history.append(...)` records the user turn before asking Gemini, so the next request includes it.
-- `client.models.generate_content(...)` sends the model name, full history, and system instruction to Gemini.
-- `response.text` is the model's plain-text answer. We print it and then add it to history for the next turn.
-- `finally: client.close()` releases the SDK's network resources even if the loop exits with an error.
-- The `__name__` check makes `main()` run when this file is launched, but not when another Python file imports it.
+#### Example `curl` Flow (Pause, Restart, Resume)
+```bash
+# 1. Create a session
+export SID=$(curl -s -X POST http://127.0.0.1:8000/sessions | python3 -c "import sys,json; print(json.load(sys.stdin)['session_id'])")
 
-One important idea: history is a list of role/content messages managed by our program. Every request includes that history. Later, the same list will also carry the model's tool requests and the results returned by our code.
+# 2. Ask for a file edit (pauses with status="needs_approval")
+curl -s -X POST "http://127.0.0.1:8000/sessions/$SID/messages" \
+  -H "Content-Type: application/json" \
+  -d '{"message": "Create hello.txt containing hello world"}'
 
+# 3. Approve (works even if server.py was restarted while paused!)
+curl -s -X POST "http://127.0.0.1:8000/sessions/$SID/approve" \
+  -H "Content-Type: application/json" \
+  -d '{"approved": true}'
+```
+
+SSE event types emitted when `?stream=true`:
+- `step` — `{"step": 1, "max_steps": 10}`
+- `delta` — `{"text": "..."}` (streamed response text chunks)
+- `tool_start` / `tool_result` — tool name, arguments, and capped output
+- `tokens` — updated `last_prompt_tokens`, `total_tokens`, `requests`
+- `done` — final `TurnResult` payload (`status`, `reply`, `tool_events`, `pending_action`, `stats`)
+
+---
+
+## Testing & Benchmarking
+
+### Unit Tests (Offline)
+```bash
+python -m unittest discover -s tests -v
+```
+Runs 9 deterministic unit tests covering `tools.py`, `context.py`, `sessions.py`, `agent.py`, and `server.py` (using temporary directories and mocked Gemini responses).
+
+### Eval Harness
+Run the 6-task coding benchmark in isolated temporary workspaces:
+```bash
+# Offline dry-run using a deterministic mock client
+python eval_harness.py --mock
+
+# Live benchmark against Gemini (saves JSON metrics report)
+python eval_harness.py --out eval_report.json
+
+# Compare another model
+python eval_harness.py --model gemini-3.5-flash --out eval_flash.json
+```
+
+---
+
+## Step-by-Step Development Log
+
+This repository was built one milestone at a time so each harness capability solves a concrete failure mode:
+
+| Stage | What Was Built | The Problem It Solved |
+| --- | --- | --- |
+| **Lesson 0 — Chat Loop** | Gemini request loop with explicit `history` list and `SYSTEM_INSTRUCTION` | A raw model call has no memory between turns |
+| **Lesson 1 — First Tool** | Read-only `read_file` with JSON schema `FunctionDeclaration`, workspace path check, and manual tool loop | A chat model cannot inspect local files; returning errors as strings lets the model recover |
+| **Lesson 2 — Tool Registry** | `tools.py` (`ToolSpec`, `TOOL_REGISTRY`, `list_files`, scoped `write_file`, unique exact-match `edit_file`) | Models need bounded, schema-validated actions and unique edits instead of risky full-file rewrites |
+| **Lesson 3 — Shell & Guardrails** | `run_command` (`30s` timeout), `requires_approval` (`[y/N]` fail-closed prompt), `8,000`-char output cap, `10`-step limit | State-changing actions and shell commands need human control, timeouts, and loop/output bounds |
+| **Lesson 4 — Context Management** | `context.py` (`SessionStats`, turn-boundary splitting, pruning old tool outputs, `/compact` + auto-summarization) | Re-sending growing tool outputs balloons token cost; naive slicing breaks `function_call`/`function_response` pairs |
+| **Lesson 5 — Verification & Phases** | `phases.py` (read-only `READ_ONLY_GEMINI_TOOLS` planner, fresh per-phase `history`, deterministic `/verify`, 1-retry recovery) | Long jobs suffer context rot and hallucinated "tests pass" claims without deterministic shell checks |
+| **Lesson 6 — Service & Persistence** | `agent.py` (resumable `PendingTurn`), `sessions.py` (atomic `.sessions/*.json` + locks), `server.py` (`ThreadingHTTPServer`) | Terminal `input()` cannot serve HTTP/UI clients; state and mid-turn approvals must survive server restarts |
+| **Upgrades — Streaming, Web UI, Tests & Evals** | `generate_content_stream` SSE, `static/index.html` UI with Allow/Deny cards, `tests/` (`unittest`), and `eval_harness.py` | Live token/tool visibility in a browser UI plus repeatable offline tests and cross-model benchmarks |
+
+---
+
+## Built-In Safety Guardrails
+
+- **Fail-closed approvals**: `write_file`, `edit_file`, and `run_command` require explicit approval (`approve_fn`) and return `"Error: action denied by user."` if missing or rejected.
+- **Workspace & protected-path isolation**: `resolve_workspace_path` blocks `../` escapes; `write_file` and `edit_file` cannot modify `.git`, `.venv`, `.env`, or `.sessions`.
+- **Bounded execution**: `MAX_STEPS_PER_TURN = 10` (cleanly terminating without dangling `function_call` turns), `COMMAND_TIMEOUT_SECONDS = 30`, `MAX_TOOL_OUTPUT_CHARS = 8_000`, `MAX_LIST_ENTRIES = 200`.
+- **Valid `history` invariants**: Streamed chunks coalesce cleanly, compaction splits only at human user-prompt boundaries, and step-limit exits never leave unanswered `function_call` parts in `history`.
