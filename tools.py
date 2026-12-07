@@ -9,8 +9,8 @@ from typing import Any, Callable
 from google.genai import types
 
 WORKSPACE_ROOT = Path.cwd().resolve()
-IGNORED_DIRS = {".git", ".venv", "__pycache__", "node_modules"}
-PROTECTED_PARTS = {".git", ".venv", ".env"}
+IGNORED_DIRS = {".git", ".venv", "__pycache__", "node_modules", ".sessions"}
+PROTECTED_PARTS = {".git", ".venv", ".env", ".sessions"}
 MAX_LIST_ENTRIES = 200
 MAX_TOOL_OUTPUT_CHARS = 8_000
 COMMAND_TIMEOUT_SECONDS = 30
