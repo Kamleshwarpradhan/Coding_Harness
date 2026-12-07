@@ -3,8 +3,9 @@
 import json
 import os
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Any
-from urllib.parse import urlparse
+from pathlib import Path
+from typing import Any, Callable
+from urllib.parse import parse_qs, urlparse
 
 from dotenv import load_dotenv
 from google import genai
@@ -19,6 +20,7 @@ load_dotenv()
 DEFAULT_HOST = os.environ.get("HOST", "127.0.0.1")
 DEFAULT_PORT = int(os.environ.get("PORT", "8000"))
 MAX_REQUEST_BYTES = 1_048_576
+STATIC_INDEX_PATH = Path(__file__).resolve().parent / "static" / "index.html"
 
 
 class AgentHTTPServer(ThreadingHTTPServer):
@@ -52,6 +54,36 @@ class AgentRequestHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
+
+    def _send_html(self, path: Path) -> None:
+        if not path.exists():
+            self._send_json(404, {"error": "Web UI not found."})
+            return
+        body = path.read_bytes()
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _wants_stream(self, parsed_url: Any) -> bool:
+        query = parse_qs(parsed_url.query)
+        if query.get("stream", [""])[0].lower() in {"1", "true", "yes"}:
+            return True
+        return "text/event-stream" in self.headers.get("Accept", "")
+
+    def _begin_sse(self) -> None:
+        self.close_connection = True
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Connection", "close")
+        self.end_headers()
+
+    def _send_sse_event(self, event_name: str, payload: dict[str, Any]) -> None:
+        frame = f"event: {event_name}\ndata: {json.dumps(payload)}\n\n".encode("utf-8")
+        self.wfile.write(frame)
+        self.wfile.flush()
 
     def _read_json_body(self) -> dict[str, Any]:
         raw_len = self.headers.get("Content-Length", "0")
@@ -88,8 +120,38 @@ class AgentRequestHandler(BaseHTTPRequestHandler):
             "stats": session.summary()["stats"],
         }
 
+    def _execute_and_respond(
+        self,
+        session: Session,
+        *,
+        stream: bool,
+        runner: Callable[[bool, Callable[[str, dict[str, Any]], None] | None], Any],
+    ) -> None:
+        if not stream:
+            result = runner(False, None)
+            session.history = result.history
+            session.pending_turn = result.pending_turn
+            self.server.store.save(session)
+            self._send_json(200, self._turn_payload(session, result))
+            return
+
+        self._begin_sse()
+        try:
+            result = runner(True, self._send_sse_event)
+            session.history = result.history
+            session.pending_turn = result.pending_turn
+            self.server.store.save(session)
+            self._send_sse_event("done", self._turn_payload(session, result))
+        except Exception as exc:  # pragma: no cover - streamed error safety net
+            self.server.store.save(session)
+            self._send_sse_event("error", {"error": str(exc)})
+
     def do_GET(self) -> None:
         parts = [p for p in urlparse(self.path).path.split("/") if p]
+
+        if parts == []:
+            self._send_html(STATIC_INDEX_PATH)
+            return
 
         if parts == ["health"]:
             self._send_json(200, {"status": "ok", "model": self.server.model})
@@ -105,7 +167,7 @@ class AgentRequestHandler(BaseHTTPRequestHandler):
                 with self.server.store.lock_for(session_id):
                     session = self._load_session(session_id)
                     if session is not None:
-                        self._send_json(200, session.summary())
+                        self._send_json(200, session.detail())
             except ValueError as exc:
                 self._send_json(400, {"error": str(exc)})
             return
@@ -113,7 +175,9 @@ class AgentRequestHandler(BaseHTTPRequestHandler):
         self._send_json(404, {"error": "Endpoint not found."})
 
     def do_POST(self) -> None:
-        parts = [p for p in urlparse(self.path).path.split("/") if p]
+        parsed = urlparse(self.path)
+        parts = [p for p in parsed.path.split("/") if p]
+        stream = self._wants_stream(parsed)
 
         if parts == ["sessions"]:
             session = self.server.store.create()
@@ -128,7 +192,7 @@ class AgentRequestHandler(BaseHTTPRequestHandler):
                     session = self._load_session(session_id)
                     if session is None:
                         return
-                    self._handle_session_action(session, action, body)
+                    self._handle_session_action(session, action, body, stream=stream)
             except (ValueError, json.JSONDecodeError) as exc:
                 self._send_json(400, {"error": str(exc)})
             return
@@ -140,6 +204,8 @@ class AgentRequestHandler(BaseHTTPRequestHandler):
         session: Session,
         action: str,
         body: dict[str, Any],
+        *,
+        stream: bool = False,
     ) -> None:
         if action == "messages":
             if session.pending_turn is not None:
@@ -160,16 +226,18 @@ class AgentRequestHandler(BaseHTTPRequestHandler):
             session.history.append(
                 types.Content(role="user", parts=[types.Part.from_text(text=message.strip())])
             )
-            result = run_resumable_turn(
-                self.server.client,
-                session.history,
-                session.stats,
-                model=self.server.model,
+            self._execute_and_respond(
+                session,
+                stream=stream,
+                runner=lambda use_stream, emit: run_resumable_turn(
+                    self.server.client,
+                    session.history,
+                    session.stats,
+                    model=self.server.model,
+                    stream=use_stream,
+                    on_event=emit,
+                ),
             )
-            session.history = result.history
-            session.pending_turn = result.pending_turn
-            self.server.store.save(session)
-            self._send_json(200, self._turn_payload(session, result))
             return
 
         if action == "approve":
@@ -182,18 +250,20 @@ class AgentRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(400, {"error": "'approved' must be a boolean (true/false)."})
                 return
 
-            result = resume_pending_turn(
-                self.server.client,
-                session.history,
-                session.stats,
-                session.pending_turn,
-                approved=approved,
-                model=self.server.model,
+            self._execute_and_respond(
+                session,
+                stream=stream,
+                runner=lambda use_stream, emit: resume_pending_turn(
+                    self.server.client,
+                    session.history,
+                    session.stats,
+                    session.pending_turn,
+                    approved=approved,
+                    model=self.server.model,
+                    stream=use_stream,
+                    on_event=emit,
+                ),
             )
-            session.history = result.history
-            session.pending_turn = result.pending_turn
-            self.server.store.save(session)
-            self._send_json(200, self._turn_payload(session, result))
             return
 
         if action == "compact":

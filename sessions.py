@@ -52,6 +52,47 @@ class Session:
             "stats": asdict(self.stats),
         }
 
+    def transcript(self) -> list[dict[str, Any]]:
+        """Render history into UI-friendly entries for GET /sessions/<id>."""
+        items: list[dict[str, Any]] = []
+        for entry in self.history:
+            texts: list[str] = []
+            tool_calls: list[dict[str, Any]] = []
+            tool_results: list[dict[str, Any]] = []
+            for part in entry.parts or []:
+                if part.text and not part.thought:
+                    texts.append(part.text)
+                elif part.function_call:
+                    tool_calls.append(
+                        {
+                            "name": part.function_call.name or "",
+                            "args": dict(part.function_call.args or {}),
+                        }
+                    )
+                elif part.function_response:
+                    tool_results.append(
+                        {
+                            "name": part.function_response.name or "",
+                            "result": str((part.function_response.response or {}).get("result", "")),
+                        }
+                    )
+            if texts or tool_calls or tool_results:
+                items.append(
+                    {
+                        "role": entry.role or "model",
+                        "text": "".join(texts),
+                        "tool_calls": tool_calls,
+                        "tool_results": tool_results,
+                    }
+                )
+        return items
+
+    def detail(self) -> dict[str, Any]:
+        """Return full session summary plus conversation transcript."""
+        payload = self.summary()
+        payload["messages"] = self.transcript()
+        return payload
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "session_id": self.session_id,

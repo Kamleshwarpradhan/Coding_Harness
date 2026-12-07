@@ -103,6 +103,7 @@ def _process_pending_calls(
     approve_fn: Callable[[str, dict[str, Any]], bool] | None,
     tool_events: list[dict[str, Any]],
     on_log: Callable[[str], None] | None,
+    on_event: Callable[[str, dict[str, Any]], None] | None = None,
 ) -> bool:
     """Execute calls in `pending.remaining_calls` until finished or paused for approval.
 
@@ -119,14 +120,97 @@ def _process_pending_calls(
         pending.remaining_calls.pop(0)
         if on_log is not None:
             on_log(f"[tool step {pending.step}/{MAX_STEPS_PER_TURN}] {call.name}({call.args})")
+        if on_event is not None:
+            on_event(
+                "tool_start",
+                {"step": pending.step, "name": call.name, "args": call.args},
+            )
 
         result = run_tool(call.name, call.args, approve_fn=approve_fn)
-        tool_events.append({"name": call.name, "args": call.args, "result": result})
+        event_payload = {"name": call.name, "args": call.args, "result": result}
+        tool_events.append(event_payload)
+        if on_event is not None:
+            on_event("tool_result", event_payload)
         pending.completed_responses.append(
             {"name": call.name, "call_id": call.call_id, "result": result}
         )
 
     return True
+
+
+def _generate_step_response(
+    client: genai.Client,
+    model: str,
+    history: list[types.Content],
+    config: types.GenerateContentConfig,
+    *,
+    stream: bool,
+    on_event: Callable[[str, dict[str, Any]], None] | None,
+) -> tuple[
+    types.Content | None,
+    list[types.FunctionCall],
+    str,
+    types.GenerateContentResponseUsageMetadata | None,
+]:
+    """Call Gemini (blocking or streaming) and return normalized step outputs."""
+    if not stream:
+        response = client.models.generate_content(
+            model=model,
+            contents=history,
+            config=config,
+        )
+        content = (
+            response.candidates[0].content
+            if response.candidates and response.candidates[0].content
+            else None
+        )
+        function_calls = list(response.function_calls or [])
+        reply_text = "" if function_calls else (response.text or "")
+        return content, function_calls, reply_text, response.usage_metadata
+
+    merged_parts: list[types.Part] = []
+    text_buffer: list[str] = []
+    reply_chunks: list[str] = []
+    function_calls: list[types.FunctionCall] = []
+    latest_usage: types.GenerateContentResponseUsageMetadata | None = None
+
+    def flush_text() -> None:
+        if text_buffer:
+            merged_parts.append(types.Part.from_text(text="".join(text_buffer)))
+            text_buffer.clear()
+
+    for chunk in client.models.generate_content_stream(
+        model=model,
+        contents=history,
+        config=config,
+    ):
+        if chunk.usage_metadata is not None:
+            latest_usage = chunk.usage_metadata
+        if chunk.function_calls:
+            function_calls.extend(chunk.function_calls)
+
+        if not (chunk.candidates and chunk.candidates[0].content and chunk.candidates[0].content.parts):
+            continue
+
+        for part in chunk.candidates[0].content.parts:
+            is_plain_text = (
+                part.text is not None
+                and not part.thought
+                and part.thought_signature is None
+                and part.function_call is None
+            )
+            if is_plain_text:
+                text_buffer.append(part.text)
+                reply_chunks.append(part.text)
+                if on_event is not None:
+                    on_event("delta", {"text": part.text})
+            else:
+                flush_text()
+                merged_parts.append(part)
+
+    flush_text()
+    content = types.Content(role="model", parts=merged_parts) if merged_parts else None
+    return content, function_calls, "".join(reply_chunks), latest_usage
 
 
 def _finish_turn(
@@ -171,7 +255,9 @@ def _run_loop(
     approve_fn: Callable[[str, dict[str, Any]], bool] | None,
     start_step: int,
     auto_compact: bool,
+    stream: bool,
     on_log: Callable[[str], None] | None,
+    on_event: Callable[[str, dict[str, Any]], None] | None,
     tool_events: list[dict[str, Any]],
 ) -> TurnResult:
     """Shared Gemini model/tool loop used for both fresh and resumed turns."""
@@ -181,19 +267,35 @@ def _run_loop(
     )
 
     for step in range(start_step, MAX_STEPS_PER_TURN + 1):
-        response = client.models.generate_content(
-            model=model,
-            contents=history,
-            config=config,
+        if on_event is not None:
+            on_event("step", {"step": step, "max_steps": MAX_STEPS_PER_TURN})
+
+        content, function_calls, reply_text, usage = _generate_step_response(
+            client,
+            model,
+            history,
+            config,
+            stream=stream,
+            on_event=on_event,
         )
-        if token_line := stats.record(response.usage_metadata):
+        if token_line := stats.record(usage):
             if on_log is not None:
                 on_log(token_line)
+            if on_event is not None:
+                on_event(
+                    "tokens",
+                    {
+                        "line": token_line,
+                        "last_prompt_tokens": stats.last_prompt_tokens,
+                        "total_tokens": stats.total_tokens,
+                        "requests": stats.requests,
+                    },
+                )
 
-        if not response.function_calls:
-            if response.candidates and response.candidates[0].content:
-                history.append(response.candidates[0].content)
-            reply = response.text or "(Gemini returned no text.)"
+        if not function_calls:
+            if content is not None:
+                history.append(content)
+            reply = reply_text or "(Gemini returned no text.)"
             return _finish_turn(
                 client,
                 model,
@@ -224,8 +326,8 @@ def _run_loop(
                 on_log=on_log,
             )
 
-        if response.candidates and response.candidates[0].content:
-            history.append(response.candidates[0].content)
+        if content is not None:
+            history.append(content)
 
         pending = PendingTurn(
             step=step,
@@ -235,7 +337,7 @@ def _run_loop(
                     args=dict(call.args or {}),
                     call_id=call.id,
                 )
-                for call in response.function_calls
+                for call in function_calls
             ],
         )
 
@@ -244,6 +346,7 @@ def _run_loop(
             approve_fn=approve_fn,
             tool_events=tool_events,
             on_log=on_log,
+            on_event=on_event,
         ):
             return TurnResult(
                 status="needs_approval",
@@ -278,7 +381,9 @@ def run_resumable_turn(
     system_instruction: str = SYSTEM_INSTRUCTION,
     approve_fn: Callable[[str, dict[str, Any]], bool] | None = None,
     auto_compact: bool = True,
+    stream: bool = False,
     on_log: Callable[[str], None] | None = None,
+    on_event: Callable[[str, dict[str, Any]], None] | None = None,
 ) -> TurnResult:
     """Run one turn, pausing if an approval-gated tool needs confirmation."""
     return _run_loop(
@@ -291,7 +396,9 @@ def run_resumable_turn(
         approve_fn=approve_fn,
         start_step=1,
         auto_compact=auto_compact,
+        stream=stream,
         on_log=on_log,
+        on_event=on_event,
         tool_events=[],
     )
 
@@ -307,7 +414,9 @@ def resume_pending_turn(
     tools: list[types.Tool] | None = None,
     system_instruction: str = SYSTEM_INSTRUCTION,
     auto_compact: bool = True,
+    stream: bool = False,
     on_log: Callable[[str], None] | None = None,
+    on_event: Callable[[str, dict[str, Any]], None] | None = None,
 ) -> TurnResult:
     """Apply a user's approval decision to a paused tool call and resume the turn."""
     if not pending.remaining_calls:
@@ -315,12 +424,22 @@ def resume_pending_turn(
 
     tool_events: list[dict[str, Any]] = []
     current = pending.remaining_calls.pop(0)
+    if on_event is not None:
+        on_event(
+            "tool_start",
+            {"step": pending.step, "name": current.name, "args": current.args},
+        )
+
     if approved:
         result = run_tool(current.name, current.args, approve_fn=lambda *_: True)
     else:
         result = "Error: action denied by user."
 
-    tool_events.append({"name": current.name, "args": current.args, "result": result})
+    event_payload = {"name": current.name, "args": current.args, "result": result}
+    tool_events.append(event_payload)
+    if on_event is not None:
+        on_event("tool_result", event_payload)
+
     pending.completed_responses.append(
         {"name": current.name, "call_id": current.call_id, "result": result}
     )
@@ -330,6 +449,7 @@ def resume_pending_turn(
         approve_fn=None,
         tool_events=tool_events,
         on_log=on_log,
+        on_event=on_event,
     ):
         return TurnResult(
             status="needs_approval",
@@ -352,6 +472,8 @@ def resume_pending_turn(
         approve_fn=None,
         start_step=pending.step + 1,
         auto_compact=auto_compact,
+        stream=stream,
         on_log=on_log,
+        on_event=on_event,
         tool_events=tool_events,
     )

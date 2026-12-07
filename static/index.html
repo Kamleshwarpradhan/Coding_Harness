@@ -1,0 +1,830 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Coding Agent Harness</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #0e1116;
+      --surface: #161b22;
+      --surface-alt: #1e2530;
+      --border: #2d3643;
+      --text: #e6edf3;
+      --muted: #93a1b3;
+      --accent: #4c8dff;
+      --accent-hover: #6aa1ff;
+      --ok: #3fb950;
+      --warn: #d29922;
+      --danger: #f85149;
+      --radius: 10px;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      --sans: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    }
+
+    * {
+      box-sizing: border-box;
+    }
+
+    html, body {
+      margin: 0;
+      height: 100%;
+      background: var(--bg);
+      color: var(--text);
+      font-family: var(--sans);
+      line-height: 1.5;
+    }
+
+    button:focus-visible,
+    textarea:focus-visible {
+      outline: 3px solid var(--accent);
+      outline-offset: 2px;
+    }
+
+    .app {
+      display: grid;
+      grid-template-columns: 270px 1fr;
+      height: 100dvh;
+    }
+
+    .sidebar {
+      display: flex;
+      flex-direction: column;
+      gap: 0.75rem;
+      padding: 1rem;
+      background: var(--surface);
+      border-inline-end: 1px solid var(--border);
+      overflow: hidden;
+    }
+
+    .sidebar-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.5rem;
+    }
+
+    .brand {
+      margin: 0;
+      font-size: 1rem;
+      font-weight: 600;
+    }
+
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      min-height: 44px;
+      padding: 0.5rem 0.9rem;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--surface-alt);
+      color: var(--text);
+      font: inherit;
+      font-size: 0.9rem;
+      font-weight: 500;
+      cursor: pointer;
+    }
+
+    .btn:hover:not(:disabled) {
+      border-color: var(--accent);
+    }
+
+    .btn:disabled {
+      opacity: 0.5;
+      cursor: not-allowed;
+    }
+
+    .btn-primary {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #081120;
+      font-weight: 600;
+    }
+
+    .btn-primary:hover:not(:disabled) {
+      background: var(--accent-hover);
+    }
+
+    .btn-allow {
+      background: var(--ok);
+      border-color: var(--ok);
+      color: #061409;
+      font-weight: 600;
+    }
+
+    .btn-deny {
+      background: transparent;
+      border-color: var(--danger);
+      color: #ff8b85;
+    }
+
+    .session-list {
+      flex: 1;
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 0.45rem;
+      padding-inline-end: 0.15rem;
+    }
+
+    .session-item {
+      width: 100%;
+      text-align: start;
+      padding: 0.65rem 0.75rem;
+      min-height: 48px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: transparent;
+      color: var(--text);
+      font: inherit;
+      cursor: pointer;
+    }
+
+    .session-item[aria-current="true"] {
+      background: var(--surface-alt);
+      border-color: var(--accent);
+    }
+
+    .session-id {
+      font-family: var(--mono);
+      font-size: 0.85rem;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 0.4rem;
+    }
+
+    .session-meta {
+      font-size: 0.78rem;
+      color: var(--muted);
+      margin-top: 0.2rem;
+    }
+
+    .badge {
+      font-family: var(--sans);
+      font-size: 0.72rem;
+      padding: 0.1rem 0.45rem;
+      border-radius: 999px;
+      background: rgba(210, 153, 34, 0.2);
+      color: #f0c36d;
+      border: 1px solid rgba(210, 153, 34, 0.5);
+    }
+
+    .main {
+      display: flex;
+      flex-direction: column;
+      min-width: 0;
+      height: 100dvh;
+    }
+
+    .topbar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.75rem;
+      padding: 0.75rem 1.25rem;
+      border-block-end: 1px solid var(--border);
+      background: var(--surface);
+    }
+
+    .token-bar {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.85rem;
+      font-family: var(--mono);
+      font-size: 0.82rem;
+      color: var(--muted);
+    }
+
+    .token-bar strong {
+      color: var(--text);
+      font-weight: 600;
+    }
+
+    .topbar-actions {
+      display: flex;
+      align-items: center;
+      gap: 0.5rem;
+    }
+
+    .thread {
+      flex: 1;
+      overflow-y: auto;
+      padding: 1.25rem;
+      display: flex;
+      flex-direction: column;
+      gap: 0.9rem;
+    }
+
+    .empty-state {
+      margin: auto;
+      max-width: 34rem;
+      text-align: center;
+      color: var(--muted);
+    }
+
+    .msg {
+      max-width: 52rem;
+      padding: 0.85rem 1rem;
+      border-radius: var(--radius);
+      border: 1px solid var(--border);
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+
+    .msg-user {
+      align-self: flex-end;
+      background: #1b2a42;
+      border-color: #2e4870;
+    }
+
+    .msg-model {
+      align-self: flex-start;
+      background: var(--surface);
+    }
+
+    .msg-role {
+      font-size: 0.75rem;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      color: var(--muted);
+      margin-bottom: 0.35rem;
+    }
+
+    .tool-card {
+      max-width: 52rem;
+      align-self: flex-start;
+      padding: 0.65rem 0.85rem;
+      border-radius: 8px;
+      background: var(--surface-alt);
+      border: 1px solid var(--border);
+      font-family: var(--mono);
+      font-size: 0.82rem;
+    }
+
+    .tool-title {
+      color: #8cc2ff;
+      font-weight: 600;
+    }
+
+    .tool-result {
+      margin-top: 0.35rem;
+      color: var(--muted);
+      white-space: pre-wrap;
+      max-height: 11rem;
+      overflow-y: auto;
+    }
+
+    .approval-card {
+      max-width: 52rem;
+      margin: 0 1.25rem 0.75rem;
+      padding: 0.9rem 1rem;
+      border-radius: var(--radius);
+      background: rgba(210, 153, 34, 0.12);
+      border: 1px solid var(--warn);
+      display: flex;
+      flex-direction: column;
+      gap: 0.6rem;
+    }
+
+    .approval-card[hidden] {
+      display: none;
+    }
+
+    .approval-title {
+      font-weight: 600;
+      color: #f3c969;
+    }
+
+    .approval-args {
+      margin: 0;
+      padding: 0.6rem;
+      border-radius: 6px;
+      background: var(--bg);
+      font-family: var(--mono);
+      font-size: 0.82rem;
+      white-space: pre-wrap;
+      max-height: 10rem;
+      overflow-y: auto;
+    }
+
+    .approval-actions {
+      display: flex;
+      gap: 0.6rem;
+    }
+
+    .composer {
+      padding: 0.9rem 1.25rem 1.1rem;
+      border-block-start: 1px solid var(--border);
+      background: var(--surface);
+    }
+
+    .status-line {
+      min-height: 1.3rem;
+      margin-bottom: 0.45rem;
+      font-size: 0.82rem;
+      color: var(--muted);
+    }
+
+    .composer-row {
+      display: flex;
+      gap: 0.65rem;
+      align-items: flex-end;
+    }
+
+    .input-wrap {
+      flex: 1;
+      display: flex;
+      flex-direction: column;
+      gap: 0.25rem;
+    }
+
+    .visually-hidden {
+      position: absolute;
+      clip-path: inset(50%);
+      overflow: hidden;
+      width: 1px;
+      height: 1px;
+      margin: -1px;
+      padding: 0;
+      border: 0;
+      white-space: nowrap;
+    }
+
+    textarea {
+      width: 100%;
+      min-height: 48px;
+      max-height: 180px;
+      padding: 0.7rem 0.85rem;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--bg);
+      color: var(--text);
+      font: inherit;
+      font-size: max(1rem, 1em);
+      resize: vertical;
+    }
+
+    @media (max-width: 760px) {
+      .app {
+        grid-template-columns: 1fr;
+        grid-template-rows: auto 1fr;
+      }
+      .sidebar {
+        max-height: 30dvh;
+        border-inline-end: 0;
+        border-block-end: 1px solid var(--border);
+      }
+    }
+  </style>
+</head>
+<body>
+  <div class="app">
+    <aside class="sidebar" aria-label="Sessions">
+      <div class="sidebar-header">
+        <h1 class="brand">Coding Agent</h1>
+        <button type="button" id="new-session-btn" class="btn btn-primary">+ New</button>
+      </div>
+      <div id="session-list" class="session-list" aria-label="Saved sessions"></div>
+    </aside>
+
+    <section class="main" aria-label="Workspace chat">
+      <header class="topbar">
+        <div class="token-bar" id="token-bar">
+          <span>Model: <strong id="model-name">...</strong></span>
+          <span>Session: <strong id="active-session-id">none</strong></span>
+          <span>Prompt: <strong id="stat-prompt">0</strong></span>
+          <span>Total: <strong id="stat-total">0</strong></span>
+          <span>Requests: <strong id="stat-requests">0</strong></span>
+        </div>
+        <div class="topbar-actions">
+          <button type="button" id="compact-btn" class="btn" disabled>Compact</button>
+        </div>
+      </header>
+
+      <main id="thread" class="thread" role="log" aria-live="polite" aria-label="Conversation">
+        <div class="empty-state" id="empty-state">
+          Create or select a session on the left, then ask the coding agent to inspect or modify files in your workspace.
+        </div>
+      </main>
+
+      <section id="approval-card" class="approval-card" aria-label="Tool approval required" hidden>
+        <div class="approval-title" id="approval-title">Approval required</div>
+        <pre class="approval-args" id="approval-args"></pre>
+        <div class="approval-actions">
+          <button type="button" id="allow-btn" class="btn btn-allow">Allow</button>
+          <button type="button" id="deny-btn" class="btn btn-deny">Deny</button>
+        </div>
+      </section>
+
+      <footer class="composer">
+        <div id="status-line" class="status-line" role="status" aria-live="polite">Ready.</div>
+        <form id="chat-form" class="composer-row">
+          <div class="input-wrap">
+            <label for="chat-input" class="visually-hidden">Message</label>
+            <textarea
+              id="chat-input"
+              name="message"
+              rows="2"
+              placeholder="Ask about files, request edits, or run checks (Enter to send, Shift+Enter for newline)..."
+              required
+            ></textarea>
+          </div>
+          <button type="submit" id="send-button" class="btn btn-primary">Send</button>
+        </form>
+      </footer>
+    </section>
+  </div>
+
+  <script>
+    const state = {
+      sessionId: null,
+      busy: false,
+      pendingAction: null,
+    };
+
+    const el = {
+      sessionList: document.getElementById('session-list'),
+      newSessionBtn: document.getElementById('new-session-btn'),
+      compactBtn: document.getElementById('compact-btn'),
+      modelName: document.getElementById('model-name'),
+      activeSessionId: document.getElementById('active-session-id'),
+      statPrompt: document.getElementById('stat-prompt'),
+      statTotal: document.getElementById('stat-total'),
+      statRequests: document.getElementById('stat-requests'),
+      thread: document.getElementById('thread'),
+      emptyState: document.getElementById('empty-state'),
+      approvalCard: document.getElementById('approval-card'),
+      approvalTitle: document.getElementById('approval-title'),
+      approvalArgs: document.getElementById('approval-args'),
+      allowBtn: document.getElementById('allow-btn'),
+      denyBtn: document.getElementById('deny-btn'),
+      statusLine: document.getElementById('status-line'),
+      chatForm: document.getElementById('chat-form'),
+      chatInput: document.getElementById('chat-input'),
+      sendButton: document.getElementById('send-button'),
+    };
+
+    function setStatus(text) {
+      el.statusLine.textContent = text;
+    }
+
+    function updateStats(stats) {
+      if (!stats) return;
+      el.statPrompt.textContent = Number(stats.last_prompt_tokens || 0).toLocaleString();
+      el.statTotal.textContent = Number(stats.total_tokens || 0).toLocaleString();
+      el.statRequests.textContent = Number(stats.requests || 0).toLocaleString();
+    }
+
+    function updateControls() {
+      const hasSession = Boolean(state.sessionId);
+      const waitingApproval = Boolean(state.pendingAction);
+      el.activeSessionId.textContent = state.sessionId || 'none';
+      el.compactBtn.disabled = !hasSession || state.busy || waitingApproval;
+      el.sendButton.disabled = state.busy || waitingApproval;
+      el.chatInput.disabled = state.busy || waitingApproval;
+      el.allowBtn.disabled = state.busy;
+      el.denyBtn.disabled = state.busy;
+
+      if (state.pendingAction) {
+        el.approvalTitle.textContent = `Approval required: ${state.pendingAction.name}`;
+        el.approvalArgs.textContent = JSON.stringify(state.pendingAction.args || {}, null, 2);
+        el.approvalCard.hidden = false;
+      } else {
+        el.approvalCard.hidden = true;
+      }
+    }
+
+    function scrollToBottom() {
+      el.thread.scrollTop = el.thread.scrollHeight;
+    }
+
+    function clearThread() {
+      el.thread.replaceChildren();
+    }
+
+    function appendMessage(role, text) {
+      if (el.emptyState.parentNode) {
+        el.emptyState.remove();
+      }
+      const box = document.createElement('article');
+      box.className = `msg ${role === 'user' ? 'msg-user' : 'msg-model'}`;
+
+      const label = document.createElement('div');
+      label.className = 'msg-role';
+      label.textContent = role === 'user' ? 'You' : 'Gemini';
+
+      const body = document.createElement('div');
+      body.textContent = text;
+
+      box.append(label, body);
+      el.thread.appendChild(box);
+      scrollToBottom();
+      return body;
+    }
+
+    function appendToolCard(name, args, resultText = null) {
+      if (el.emptyState.parentNode) {
+        el.emptyState.remove();
+      }
+      const card = document.createElement('div');
+      card.className = 'tool-card';
+
+      const title = document.createElement('div');
+      title.className = 'tool-title';
+      title.textContent = `[tool] ${name}(${JSON.stringify(args || {})})`;
+
+      const res = document.createElement('div');
+      res.className = 'tool-result';
+      res.textContent = resultText === null ? 'Running...' : resultText;
+
+      card.append(title, res);
+      el.thread.appendChild(card);
+      scrollToBottom();
+      return res;
+    }
+
+    function renderTranscript(messages) {
+      clearThread();
+      if (!messages || messages.length === 0) {
+        el.thread.appendChild(el.emptyState);
+        return;
+      }
+      for (const item of messages) {
+        if (item.text) {
+          appendMessage(item.role, item.text);
+        }
+        for (const call of item.tool_calls || []) {
+          appendToolCard(call.name, call.args, '(requested)');
+        }
+        for (const tr of item.tool_results || []) {
+          appendToolCard(tr.name, {}, tr.result);
+        }
+      }
+    }
+
+    async function fetchJson(url, options = {}) {
+      const res = await fetch(url, options);
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data.error || `HTTP ${res.status}`);
+      }
+      return data;
+    }
+
+    async function refreshSessions() {
+      const data = await fetchJson('/sessions');
+      el.sessionList.replaceChildren();
+      for (const sess of data.sessions || []) {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'session-item';
+        if (sess.session_id === state.sessionId) {
+          btn.setAttribute('aria-current', 'true');
+        }
+
+        const top = document.createElement('div');
+        top.className = 'session-id';
+        const idSpan = document.createElement('span');
+        idSpan.textContent = sess.session_id;
+        top.appendChild(idSpan);
+
+        if (sess.status === 'needs_approval') {
+          const badge = document.createElement('span');
+          badge.className = 'badge';
+          badge.textContent = 'Approval';
+          top.appendChild(badge);
+        }
+
+        const meta = document.createElement('div');
+        meta.className = 'session-meta';
+        meta.textContent = `${sess.user_turns} turns • ${Number(sess.stats?.total_tokens || 0).toLocaleString()} tok`;
+
+        btn.append(top, meta);
+        btn.addEventListener('click', () => selectSession(sess.session_id));
+        el.sessionList.appendChild(btn);
+      }
+      return data.sessions || [];
+    }
+
+    async function selectSession(sessionId) {
+      if (state.busy) return;
+      const detail = await fetchJson(`/sessions/${encodeURIComponent(sessionId)}`);
+      state.sessionId = detail.session_id;
+      state.pendingAction = detail.pending_action || null;
+      updateStats(detail.stats);
+      renderTranscript(detail.messages || []);
+      updateControls();
+      await refreshSessions();
+      setStatus(state.pendingAction ? 'Waiting for tool approval.' : `Loaded session ${sessionId}.`);
+    }
+
+    async function createSession() {
+      if (state.busy) return;
+      const created = await fetchJson('/sessions', { method: 'POST' });
+      await selectSession(created.session_id);
+      el.chatInput.focus();
+    }
+
+    async function consumeSse(url, payload) {
+      const response = await fetch(url, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Accept': 'text/event-stream',
+        },
+        body: JSON.stringify(payload),
+      });
+
+      if (!response.ok) {
+        const err = await response.json().catch(() => ({}));
+        throw new Error(err.error || `HTTP ${response.status}`);
+      }
+
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = '';
+      let streamBodyEl = null;
+      let activeToolResEl = null;
+
+      function handleEvent(rawEvent) {
+        let eventName = 'message';
+        const dataLines = [];
+        for (const line of rawEvent.split('\n')) {
+          if (line.startsWith('event:')) {
+            eventName = line.slice(6).trim();
+          } else if (line.startsWith('data:')) {
+            dataLines.push(line.slice(5).trim());
+          }
+        }
+        if (dataLines.length === 0) return;
+        const data = JSON.parse(dataLines.join('\n'));
+
+        if (eventName === 'step') {
+          streamBodyEl = null;
+          setStatus(`Step ${data.step}/${data.max_steps}...`);
+        } else if (eventName === 'delta') {
+          if (!streamBodyEl) {
+            streamBodyEl = appendMessage('model', '');
+          }
+          streamBodyEl.textContent += data.text || '';
+          scrollToBottom();
+        } else if (eventName === 'tool_start') {
+          setStatus(`Running ${data.name}...`);
+          activeToolResEl = appendToolCard(data.name, data.args, null);
+        } else if (eventName === 'tool_result') {
+          if (activeToolResEl) {
+            activeToolResEl.textContent = data.result || '';
+            activeToolResEl = null;
+          } else {
+            appendToolCard(data.name, data.args, data.result || '');
+          }
+        } else if (eventName === 'tokens') {
+          updateStats(data);
+        } else if (eventName === 'done') {
+          state.pendingAction = data.pending_action || null;
+          updateStats(data.stats);
+          if (data.status === 'completed' && !streamBodyEl && data.reply) {
+            appendMessage('model', data.reply);
+          }
+          setStatus(
+            data.status === 'needs_approval'
+              ? `Paused: approve or deny ${data.pending_action?.name || 'tool'}.`
+              : 'Ready.'
+          );
+        } else if (eventName === 'error') {
+          throw new Error(data.error || 'Stream error');
+        }
+      }
+
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        const frames = buffer.split('\n\n');
+        buffer = frames.pop() || '';
+        for (const frame of frames) {
+          if (frame.trim()) handleEvent(frame);
+        }
+      }
+      if (buffer.trim()) {
+        handleEvent(buffer);
+      }
+    }
+
+    async function sendMessage(text) {
+      if (!state.sessionId) {
+        await createSession();
+      }
+      state.busy = true;
+      updateControls();
+      appendMessage('user', text);
+      setStatus('Thinking...');
+      try {
+        await consumeSse(
+          `/sessions/${encodeURIComponent(state.sessionId)}/messages?stream=true`,
+          { message: text }
+        );
+      } catch (err) {
+        setStatus(`Error: ${err.message}`);
+        appendMessage('model', `Error: ${err.message}`);
+      } finally {
+        state.busy = false;
+        updateControls();
+        await refreshSessions();
+        if (!state.pendingAction) {
+          el.chatInput.focus();
+        }
+      }
+    }
+
+    async function sendApproval(approved) {
+      if (!state.sessionId || state.busy) return;
+      state.busy = true;
+      state.pendingAction = null;
+      updateControls();
+      setStatus(approved ? 'Approved. Resuming...' : 'Denied. Resuming...');
+      try {
+        await consumeSse(
+          `/sessions/${encodeURIComponent(state.sessionId)}/approve?stream=true`,
+          { approved }
+        );
+      } catch (err) {
+        setStatus(`Error: ${err.message}`);
+        appendMessage('model', `Error: ${err.message}`);
+      } finally {
+        state.busy = false;
+        updateControls();
+        await refreshSessions();
+        if (!state.pendingAction) {
+          el.chatInput.focus();
+        }
+      }
+    }
+
+    el.newSessionBtn.addEventListener('click', () => createSession());
+    el.allowBtn.addEventListener('click', () => sendApproval(true));
+    el.denyBtn.addEventListener('click', () => sendApproval(false));
+
+    el.compactBtn.addEventListener('click', async () => {
+      if (!state.sessionId || state.busy) return;
+      state.busy = true;
+      updateControls();
+      setStatus('Compacting older turns...');
+      try {
+        const res = await fetchJson(`/sessions/${encodeURIComponent(state.sessionId)}/compact`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: '{}',
+        });
+        updateStats(res.session?.stats);
+        setStatus(
+          `Compacted=${res.compacted}, pruned ${res.pruned_tool_chars || 0} old tool chars.`
+        );
+        await selectSession(state.sessionId);
+      } catch (err) {
+        setStatus(`Compact error: ${err.message}`);
+      } finally {
+        state.busy = false;
+        updateControls();
+      }
+    });
+
+    // IME-safe Enter-to-submit (prevents submitting mid-composition in CJK/IME).
+    el.chatInput.addEventListener('keydown', (event) => {
+      if (event.key === 'Enter' && !event.shiftKey) {
+        event.preventDefault();
+        if (event.isComposing || event.keyCode === 229) {
+          return;
+        }
+        el.chatForm.requestSubmit();
+      }
+    });
+
+    el.chatForm.addEventListener('submit', async (event) => {
+      event.preventDefault();
+      const text = el.chatInput.value.trim();
+      if (!text || state.busy) return;
+      el.chatInput.value = '';
+      await sendMessage(text);
+    });
+
+    async function init() {
+      const health = await fetchJson('/health');
+      el.modelName.textContent = health.model || 'unknown';
+      const sessions = await refreshSessions();
+      if (sessions.length > 0) {
+        await selectSession(sessions[0].session_id);
+      } else {
+        await createSession();
+      }
+    }
+
+    init().catch((err) => setStatus(`Startup error: ${err.message}`));
+  </script>
+</body>
+</html>
